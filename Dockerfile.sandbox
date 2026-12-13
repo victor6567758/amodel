@@ -1,0 +1,7 @@
+# Optional throwaway sandbox for running model-written code (SANDBOX=docker in .env).
+# Built once:   docker build -f Dockerfile.sandbox -t agentflow-sandbox .
+# Run per check with --network none, no secrets, capped CPU/memory/processes (see agent/workspace.py).
+FROM python:3.12-slim
+COPY target-repo/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
+WORKDIR /work

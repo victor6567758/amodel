@@ -1,0 +1,41 @@
+# Observability infrastructure only. The agent and Ollama run on your machine.
+#   docker compose up -d --build     start
+#   docker compose down              stop (add -v to also delete stored metrics)
+# Everything is published on 127.0.0.1 only: Redis has no password.
+services:
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes: [redis-data:/data]
+    ports: ["127.0.0.1:6379:6379"]      # the agent (on your machine) writes run records here
+
+  exporter:                              # reads Redis, serves Prometheus metrics
+    build:
+      context: .
+      dockerfile: Dockerfile.exporter
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    depends_on: [redis]
+    ports: ["127.0.0.1:9100:9100"]
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes: ["./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["127.0.0.1:9090:9090"]
+    depends_on: [exporter]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/agentflow.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [prometheus]
+
+volumes:
+  redis-data:
+  grafana-data:

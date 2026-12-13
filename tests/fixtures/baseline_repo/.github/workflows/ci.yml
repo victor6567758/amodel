@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+# Least privilege: the default token can only read. Pin third-party actions to a full commit SHA
+# in a real project (the tags below keep the example readable; Dependabot keeps them current).
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements.txt
+      - run: ruff check .
+
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements.txt pip-audit
+      - name: Static analysis of the application code (bandit)
+        run: bandit -q -r app -ll
+      - name: Known-vulnerable dependencies (pip-audit)
+        run: pip-audit -r requirements.txt
+
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements.txt
+      - run: pytest -q
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ac-results
+          path: ac_results.json
+
+  # Every PR opened by the agent must carry an .ac/issue-N.json file and every
+  # criterion in it must be covered by a passing test.
+  ac-coverage:
+    if: github.event_name == 'pull_request'
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/download-artifact@v4
+        with: { name: ac-results }
+      - name: Check acceptance criteria
+        run: |
+          files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -E '^\.ac/issue-[0-9]+\.json$' || true)
+          if [ -z "$files" ]; then
+            if [[ "${{ github.head_ref }}" == ai/* ]]; then
+              echo "::error::AI branch without an .ac/issue-N.json file"; exit 1
+            fi
+            echo "No acceptance-criteria file in this PR (human PR) - nothing to check."; exit 0
+          fi
+          python scripts/check_ac_coverage.py --ac-file $files

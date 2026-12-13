@@ -1,0 +1,11 @@
+[tool.pytest.ini_options]
+filterwarnings = ["ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning"]
+testpaths = ["tests"]
+pythonpath = ["."]
+# Note: "workspace" is intentionally absent. norecursedirs matches any directory basename, so it
+# would also skip integration/workspace. The root clone directory is excluded by addopts below.
+norecursedirs = ["target-repo", ".chroma", "chroma", "monitoring", "fixtures", ".venv"]
+addopts = "--ignore=.workspace --ignore=target-repo --ignore=tests/fixtures"
+
+[tool.ruff]
+line-length = 120
