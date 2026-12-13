@@ -72,13 +72,19 @@ TESTS_SYSTEM_PROMPT = (
     '@pytest.mark.ac("AC-n") using that criterion\'s exact id. Import pytest.\n'
     "3. Use the `client` fixture (a FastAPI TestClient) as in the example. Create data through the API.\n"
     "4. Test behaviour described by the criterion, nothing more. Keep lines under 100 characters.\n"
-    "5. The feature does NOT exist yet; write the tests it must satisfy. No network, no subprocesses."
+    "5. The feature may already exist or may not exist yet; either way, write the tests the criteria "
+    "describe. Never change the contract of an endpoint that already exists. No network, no subprocesses.\n"
+    "6. Existing endpoints keep their status codes, listed in the API contract in the user message. "
+    "For example, POST /items returns 201, not 200: never assert 200 on the POST that creates a fixture. "
+    "Assert the status of the response the criterion is about, not of the setup call."
     + UNTRUSTED_NOTE
 )
 
 TESTS_USER_PROMPT = (
     "conftest.py (fixtures):\n```python\n{conftest}\n```\n\n"
     "app/schemas.py (send every required field, with valid values):\n```python\n{schemas}\n```\n\n"
+    "API contract - routes that already exist (method, path, status code):\n{contract}\n\n"
+    "Existing tests (read-only examples; do NOT modify them):\n{existing_tests}\n\n"
     "Every test MUST be decorated like this (the id is the criterion's id, written exactly):\n"
     "```python\n{example}```\n\n"
     "Existing app code:\n{context}\n\nPlanned approach: {approach}\n\nTicket:\n{ticket}"
@@ -302,7 +308,9 @@ class Nodes:
         """Ask the model for pytest tests first, one marked test per acceptance criterion.
 
         Tests are derived from the criteria, not from the code, so the coder cannot define its
-        own success bar. After each answer the written files are parsed with ``marked_ac_ids``;
+        own success bar. The prompt also carries the existing API contract and test files, so a
+        setup call cannot be mistaken for the behaviour under test (a ``POST /items`` fixture
+        answers 201, not 200). After each answer the written files are parsed with ``marked_ac_ids``;
         while a criterion is missing, the model gets the list of missing ids and tries again.
         If tests are still missing after three tries the node stops with ``test_generation``:
         the coder may not edit ``tests/``, so retrying it could never help.
@@ -312,8 +320,12 @@ class Nodes:
             # Stable material first (fixtures, example), ticket-specific material last:
             # this keeps Ollama's cached prompt prefix reusable between retries.
             user = TESTS_USER_PROMPT.format(
-                conftest=self.deps.workspace.read("conftest.py"), schemas=self.deps.workspace.read("app/schemas.py"), example=MARKED_TEST_EXAMPLE, context=s["context"],
-                approach=s["approach"], ticket=self.ticket_block(s))
+                conftest=self.deps.workspace.read("conftest.py"),
+                schemas=self.deps.workspace.read("app/schemas.py"),
+                contract=self._api_contract() or "(no routes found under app/)",
+                existing_tests=self._existing_tests_for_writer() or "(no existing tests)",
+                example=MARKED_TEST_EXAMPLE, context=s["context"], approach=s["approach"],
+                ticket=self.ticket_block(s))
             self.deps.workspace.write_json(f".ac/issue-{s['issue_number']}.json",
                             {"issue": s["issue_number"], "acceptance_criteria": s["acs"]})
             tries, written, missing = 3, [], []
@@ -529,6 +541,35 @@ class Nodes:
             used += len(block)
         return "\n\n".join(parts)
 
+    def _api_contract(self) -> str:
+        """The route table of every module under app/, for the test-writer prompt."""
+        blocks = []
+        for path in self.deps.workspace.source_files():
+            if path.startswith("app/") and path.endswith(".py"):
+                routes = self.api_contract(self.deps.workspace.read(path))
+                if routes:
+                    blocks.append(f"### {path}\n{routes}")
+        return "\n\n".join(blocks)
+
+    def _existing_tests_for_writer(self, budget_chars: int = 6000) -> str:
+        """Existing tests as read-only examples of the API's real contract and style.
+
+        The RAG index deliberately leaves ``tests/`` out, so without this section the test writer
+        never sees, for example, that ``POST /items`` returns 201. The baseline tests come first;
+        the rest are added while the character budget allows.
+        """
+        paths = [p for p in self.deps.workspace.source_files()
+                 if p.startswith("tests/") and p.endswith(".py")]
+        paths.sort(key=lambda p: (not p.endswith("/test_baseline.py"), p))
+        parts, used = [], 0
+        for path in paths:
+            block = f"### {path}\n```python\n{self.deps.workspace.read(path)}\n```"
+            if used + len(block) > budget_chars:
+                continue
+            parts.append(block)
+            used += len(block)
+        return "\n\n".join(parts)
+
     def _plan_with_tools(self, s: AgentState, system: str, user: str) -> tuple[Plan, str]:
         """Agentic retrieval: the model decides what to look up.
 
@@ -622,6 +663,48 @@ class Nodes:
 
         visit(ast.parse(source).body, set())
         return found
+
+    @staticmethod
+    def api_contract(source: str) -> str:
+        """Render the routes a module declares, with the status code each one returns.
+
+        The test writer must know the contract of endpoints that already exist: a setup call to
+        ``POST /items`` answers 201, not 200, and a test that asserts 200 there can never pass.
+        Parsed from the source so the contract is exact and stable, like
+        ``parse_acceptance_criteria`` and ``marked_ac_ids``.
+
+        Returns:
+            One ``- METHOD path -> status (handler)`` line per route; an empty string when the
+            module declares none.
+        """
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            return ""
+        routes = []
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for dec in node.decorator_list:
+                if not (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute)):
+                    continue
+                method = dec.func.attr
+                if method not in ("get", "post", "put", "patch", "delete", "head", "options"):
+                    continue
+                path = next((a.value for a in dec.args
+                             if isinstance(a, ast.Constant) and isinstance(a.value, str)), None)
+                status, response = "200", ""
+                for kw in dec.keywords:
+                    if (kw.arg == "path" and isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)):
+                        path = kw.value.value
+                    elif kw.arg == "status_code":
+                        status = ast.unparse(kw.value)
+                    elif kw.arg == "response_model":
+                        response = f", response_model={ast.unparse(kw.value)}"
+                if path is not None:
+                    routes.append(f"- {method.upper()} {path} -> {status} ({node.name}{response})")
+        return "\n".join(routes)
 
     @staticmethod
     def ac_text(acs: list[dict]) -> str:
